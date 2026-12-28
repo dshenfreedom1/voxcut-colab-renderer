@@ -22,7 +22,7 @@ v2.4.0 Permanent Decoupled Broadcast Compositor ("Deploy Once, Freeze Forever"):
 
 from __future__ import annotations
 
-RENDERER_VERSION = "2.17.0"
+RENDERER_VERSION = "2.17.1"
 
 _KNOWN_SPEC_KEYS = {
     "schema", "version", "width", "height", "fps", "duration_sec", "video_url", "audio_url",
@@ -178,44 +178,128 @@ def _render_static_image_ken_burns(
     motion_index: int = 0,
     motion_type: str = "",
 ) -> Path:
-    """Apply smooth cosine ease-in-out Motion Grammar (zoom_in/zoom_out/pan_left/pan_right/punch_in/static_hold)."""
+    """Sub-pixel Float Affine Warp camera motion (OpenCV cv2.warpAffine -> Pillow AFFINE BICUBIC fallback).
+    Completely eliminates FFmpeg zoompan integer-pixel jitter on geometric lines, buildings & server racks!
+    """
     dur = max(0.8, float(duration_sec or 4.0))
-    frames = max(int(fps * 0.8), int(round(dur * fps)))
-    ss_w = min(3840, int(round(width * 1.6)))
-    ss_h = min(3840, int(round(height * 1.6)))
-    ease = f"(0.5*(1-cos(PI*min(1,on/{max(1, frames):.1f}))))"
+    frames = max(int(fps * 0.5), int(round(dur * fps)))
     m = str(motion_type or "").strip().lower()
     if m not in ("zoom_in", "zoom_out", "pan_left", "pan_right", "punch_in", "static_hold"):
         m = ("zoom_in", "zoom_out", "pan_left", "pan_right")[int(motion_index) % 4]
-    if m == "zoom_out":
-        zp = f"zoompan=z='1.10-0.10*{ease}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s={width}x{height}:fps={fps}"
-    elif m == "pan_left":
-        zp = f"zoompan=z='1.12':x='(iw-iw/zoom)*(1-{ease})':y='ih/2-(ih/zoom/2)':d={frames}:s={width}x{height}:fps={fps}"
-    elif m == "pan_right":
-        zp = f"zoompan=z='1.12':x='(iw-iw/zoom)*{ease}':y='ih/2-(ih/zoom/2)':d={frames}:s={width}x{height}:fps={fps}"
-    elif m == "punch_in":
-        pf = max(4.0, round(0.25 * fps, 1))
-        pe = f"(0.5*(1-cos(PI*min(1,on/{pf:.1f}))))"
-        zp = f"zoompan=z='1.00+0.07*{pe}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s={width}x{height}:fps={fps}"
-    elif m == "static_hold":
-        zp = f"zoompan=z='1.00+0.02*{ease}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s={width}x{height}:fps={fps}"
-    else:
-        zp = f"zoompan=z='1.00+0.08*{ease}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s={width}x{height}:fps={fps}"
 
-    vf = (
-        f"scale={ss_w}:{ss_h}:force_original_aspect_ratio=increase:flags=lanczos,"
-        f"crop={ss_w}:{ss_h},{zp},format=yuv420p"
-    )
+    # Pre-scale & center-crop source image to 1.25x target canvas for smooth sub-pixel sampling
+    src_w = int(round(width * 1.25))
+    src_h = int(round(height * 1.25))
+    src_w += src_w % 2
+    src_h += src_h % 2
+
+    from PIL import Image, ImageOps
+    with Image.open(img_path) as im_raw:
+        im_rgb = ImageOps.exif_transpose(im_raw).convert("RGB")
+        iw, ih = im_rgb.size
+        cover_scale = max(src_w / max(1, iw), src_h / max(1, ih))
+        rw = max(src_w, int(round(iw * cover_scale)))
+        rh = max(src_h, int(round(ih * cover_scale)))
+        im_scaled = im_rgb.resize((rw, rh), Image.Resampling.LANCZOS)
+        left = (rw - src_w) // 2
+        top = (rh - src_h) // 2
+        base_img = im_scaled.crop((left, top, left + src_w, top + src_h))
+
+    use_cv2 = False
+    cv2_mod = None
+    np_mod = None
+    base_np = None
+    try:
+        import cv2 as _cv2  # type: ignore
+        import numpy as _np  # type: ignore
+        cv2_mod = _cv2
+        np_mod = _np
+        base_np = _np.asarray(base_img, dtype=_np.uint8)
+        use_cv2 = True
+    except Exception:
+        use_cv2 = False
+
     enc = _pick_gpu_encoder()
-    subprocess.run(
-        [
-            "ffmpeg", "-y", "-v", "error", "-loop", "1", "-i", str(img_path),
-            "-vf", vf, "-t", f"{dur:.3f}",
-            *enc, "-pix_fmt", "yuv420p", str(out_mp4),
-        ],
-        check=True,
-        timeout=300,
-    )
+    ff_cmd = [
+        "ffmpeg", "-y", "-v", "error",
+        "-f", "rawvideo", "-vcodec", "rawvideo",
+        "-s", f"{width}x{height}", "-pix_fmt", "rgb24", "-r", str(fps),
+        "-i", "-",
+        *enc, "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+        str(out_mp4),
+    ]
+    proc = subprocess.Popen(ff_cmd, stdin=subprocess.PIPE)
+    assert proc.stdin is not None
+
+    punch_frames = max(4.0, 0.25 * fps)
+    base_scale = src_w / float(width)  # 1.25
+    cx_src = src_w * 0.5
+    cy_src = src_h * 0.5
+    cx_dst = width * 0.5
+    cy_dst = height * 0.5
+
+    try:
+        for fi in range(frames):
+            t = fi / float(max(1, frames - 1))
+            ease = 0.5 * (1.0 - math.cos(math.pi * t))
+            dx_src = 0.0
+            dy_src = 0.0
+            if m == "zoom_out":
+                z = 1.10 - 0.10 * ease
+            elif m == "pan_left":
+                z = 1.12
+                eff_s = base_scale / z
+                max_pan = max(0.0, cx_src - (width * 0.5 * eff_s) - 1.0)
+                dx_src = max_pan * (1.0 - 2.0 * ease)
+            elif m == "pan_right":
+                z = 1.12
+                eff_s = base_scale / z
+                max_pan = max(0.0, cx_src - (width * 0.5 * eff_s) - 1.0)
+                dx_src = max_pan * (2.0 * ease - 1.0)
+            elif m == "punch_in":
+                pt = min(1.0, fi / punch_frames)
+                pe = 0.5 * (1.0 - math.cos(math.pi * pt))
+                z = 1.00 + 0.07 * pe
+            elif m == "static_hold":
+                z = 1.00 + 0.02 * ease
+            else:
+                # zoom_in
+                z = 1.00 + 0.08 * ease
+
+            # Source-per-destination pixel step (<= 1.25 / z)
+            inv_s = base_scale / z
+            tx = (cx_src + dx_src) - cx_dst * inv_s
+            ty = (cy_src + dy_src) - cy_dst * inv_s
+
+            if use_cv2 and cv2_mod is not None and np_mod is not None and base_np is not None:
+                # Forward matrix maps source -> destination: dst = (src - t) / inv_s
+                fwd_s = 1.0 / inv_s
+                mat = np_mod.array([[fwd_s, 0.0, -tx * fwd_s], [0.0, fwd_s, -ty * fwd_s]], dtype=np_mod.float32)
+                warped = cv2_mod.warpAffine(
+                    base_np,
+                    mat,
+                    (width, height),
+                    flags=cv2_mod.INTER_LINEAR,
+                    borderMode=cv2_mod.BORDER_REPLICATE,
+                )
+                proc.stdin.write(warped.tobytes())
+            else:
+                # Pillow AFFINE uses inverse mapping (dst -> src): (a, b, c, d, e, f)
+                frame_img = base_img.transform(
+                    (width, height),
+                    Image.Transform.AFFINE,
+                    (inv_s, 0.0, tx, 0.0, inv_s, ty),
+                    resample=Image.Resampling.BICUBIC,
+                )
+                proc.stdin.write(frame_img.tobytes())
+    finally:
+        try:
+            proc.stdin.close()
+        except Exception:
+            pass
+    rc = proc.wait(timeout=300)
+    if rc != 0:
+        raise RuntimeError(f"FFmpeg sub-pixel affine pipe failed with exit code {rc}")
     return out_mp4
 
 
@@ -495,9 +579,9 @@ _OFL_FONT_URLS: dict[str, tuple[str, list[str]]] = {
         ],
     ),
     "gensen_rounded_bold": (
-        "GenSenRounded2TW-B.otf",
+        "GenSenRounded2-B.ttc",
         [
-            "https://github.com/ButTaiwan/gensen-font/raw/master/otf/GenSenRounded2TW-B.otf",
+            "https://github.com/ButTaiwan/gensen-font/raw/master/ttc/GenSenRounded2-B.ttc",
             "https://github.com/notofonts/noto-cjk/raw/main/Sans/OTF/TraditionalChinese/NotoSansCJKtc-Bold.otf",
         ],
     ),
@@ -1495,7 +1579,8 @@ def render_from_timeline_spec_url(spec_url: str, output_mp4: str | Path) -> Path
                 cmd.extend(["-stream_loop", "-1", "-i", str(bgm_path)])
                 bgm_idx = next_idx
                 next_idx += 1
-                filters.append(f"[{bgm_idx}:a]volume=-22dB[abgm]")
+                bgm_db = max(-36.0, min(-6.0, float(spec.get("bgm_volume_db") if spec.get("bgm_volume_db") is not None else -22.0)))
+                filters.append(f"[{bgm_idx}:a]volume={bgm_db:.1f}dB[abgm]")
                 audio_mix_inputs.append("[abgm]")
                 has_extra_audio = True
             except Exception as bgm_exc:
