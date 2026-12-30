@@ -22,7 +22,7 @@ v2.4.0 Permanent Decoupled Broadcast Compositor ("Deploy Once, Freeze Forever"):
 
 from __future__ import annotations
 
-RENDERER_VERSION = "2.17.1"
+RENDERER_VERSION = "2.17.6"
 
 _KNOWN_SPEC_KEYS = {
     "schema", "version", "width", "height", "fps", "duration_sec", "video_url", "audio_url",
@@ -41,6 +41,7 @@ import re
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
 import urllib.request
 import wave
@@ -49,6 +50,88 @@ from pathlib import Path
 from typing import Any
 
 from PIL import Image, ImageDraw, ImageFont
+
+
+def _win_subprocess_kwargs() -> dict[str, Any]:
+    if os.name == "nt":
+        return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)}
+    return {}
+
+
+def _resolve_tool_bin(name: str) -> str:
+    """Resolve ffmpeg/ffprobe across Colab (Linux PATH), frozen PyInstaller bundles, and dev trees.
+
+    Search order:
+      1. Environment variable VOXCUT_FFMPEG_BIN / VOXCUT_FFPROBE_BIN
+      2. <executable_dir>/bin/<name>[.exe]
+      3. <sys._MEIPASS>/bin/<name>[.exe] (when running frozen)
+      4. <repo_root>/bin/<name>[.exe]
+      5. System PATH (shutil.which)
+    """
+    ext = ".exe" if os.name == "nt" else ""
+    env_val = str(os.environ.get(f"VOXCUT_{name.upper()}_BIN") or "").strip()
+    if env_val:
+        return env_val
+
+    candidate_dirs: list[Path] = []
+    try:
+        exe_parent = Path(sys.executable).parent
+        candidate_dirs.append(exe_parent / "bin")
+        exe_res_parent = Path(sys.executable).resolve().parent
+        if exe_res_parent != exe_parent:
+            candidate_dirs.append(exe_res_parent / "bin")
+    except Exception:
+        pass
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidate_dirs.append(Path(meipass) / "bin")
+    try:
+        repo_bin = Path(__file__).resolve().parent.parent / "bin"
+        candidate_dirs.append(repo_bin)
+    except Exception:
+        pass
+
+    for d in candidate_dirs:
+        cand = d / f"{name}{ext}"
+        if cand.is_file():
+            return str(cand)
+
+    found = shutil.which(name)
+    if found:
+        return found
+
+    if getattr(sys, "frozen", False):
+        return str(Path(sys.executable).parent / "bin" / f"{name}{ext}")
+    return name
+
+
+def _normalize_tool_cmd(cmd: list[str]) -> list[str]:
+    if not cmd:
+        return cmd
+    head = str(cmd[0])
+    if head in ("ffmpeg", "ffprobe"):
+        return [_resolve_tool_bin(head), *cmd[1:]]
+    return cmd
+
+
+def _run_tool(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[Any]:
+    resolved_cmd = _normalize_tool_cmd(cmd)
+    merged = {**_win_subprocess_kwargs(), **kwargs}
+    try:
+        return subprocess.run(resolved_cmd, **merged)
+    except FileNotFoundError as exc:
+        missing = exc.filename or (resolved_cmd[0] if resolved_cmd else str(cmd[0] if cmd else "ffmpeg"))
+        raise RuntimeError(f"找不到系統或內建工具執行檔：{missing}（請確認安裝包 bin 資料夾是否完整）") from exc
+
+
+def _popen_tool(cmd: list[str], **kwargs: Any) -> subprocess.Popen[Any]:
+    resolved_cmd = _normalize_tool_cmd(cmd)
+    merged = {**_win_subprocess_kwargs(), **kwargs}
+    try:
+        return subprocess.Popen(resolved_cmd, **merged)
+    except FileNotFoundError as exc:
+        missing = exc.filename or (resolved_cmd[0] if resolved_cmd else str(cmd[0] if cmd else "ffmpeg"))
+        raise RuntimeError(f"找不到系統或內建工具執行檔：{missing}（請確認安裝包 bin 資料夾是否完整）") from exc
 
 _HL_PATTERN = re.compile(r"(==.+?==|!!.+?!!|@@.+?@@)")
 _GDRIVE_FILE_RE = re.compile(r"drive\.google\.com/(?:file/d/|open\?[^#]*\bid=|uc\?[^#]*\bid=)([A-Za-z0-9_-]{10,})")
@@ -228,7 +311,7 @@ def _render_static_image_ken_burns(
         *enc, "-pix_fmt", "yuv420p", "-movflags", "+faststart",
         str(out_mp4),
     ]
-    proc = subprocess.Popen(ff_cmd, stdin=subprocess.PIPE)
+    proc = _popen_tool(ff_cmd, stdin=subprocess.PIPE)
     assert proc.stdin is not None
 
     punch_frames = max(4.0, 0.25 * fps)
@@ -358,7 +441,7 @@ def _synthesize_transition_sfx(work_dir: Path) -> tuple[Path, Path]:
 def _audio_is_audible(media_path: Path) -> bool:
     """Return True if audio track has real signal (> -75 dB); avoids FFmpeg loudnorm NaN crash on pure digital silence."""
     try:
-        res = subprocess.run(
+        res = _run_tool(
             ["ffmpeg", "-hide_banner", "-i", str(media_path), "-af", "volumedetect", "-f", "null", "-"],
             capture_output=True,
             text=True,
@@ -374,11 +457,14 @@ def _audio_is_audible(media_path: Path) -> bool:
 
 def _probe_duration_sec(media_path: Path, fallback: float = 4.0) -> float:
     try:
-        out = subprocess.check_output(
+        res = _run_tool(
             ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", str(media_path)],
+            capture_output=True,
             text=True,
             timeout=30,
-        ).strip()
+            check=True,
+        )
+        out = (res.stdout or "").strip()
         val = float(out)
         if val > 0.1:
             return val
@@ -682,7 +768,7 @@ def _load_cjk_font(size: int, font_key: str = "auto") -> Any:
     candidates = base_list + [p for p in defaults if p not in base_list]
     if shutil.which("fc-list"):
         try:
-            proc = subprocess.run(
+            proc = _run_tool(
                 ["fc-list", ":lang=zh", "-f", "%{file}\n"],
                 capture_output=True,
                 text=True,
@@ -727,7 +813,7 @@ def _apply_punctuation_to_space(text: str) -> str:
 def _probe_nvenc_usable() -> bool:
     """Verify h264_nvenc can actually initialize CUDA/GPU before using it (prevents exit 255 on CPU hosts)."""
     try:
-        proc = subprocess.run(
+        proc = _run_tool(
             [
                 "ffmpeg", "-nostdin", "-v", "error",
                 "-f", "lavfi", "-i", "color=c=black:s=256x144:d=0.1",
@@ -745,7 +831,7 @@ def _probe_nvenc_usable() -> bool:
 
 def _pick_gpu_encoder() -> list[str]:
     try:
-        out = subprocess.run(["ffmpeg", "-hide_banner", "-encoders"], capture_output=True, text=True, check=False).stdout
+        out = _run_tool(["ffmpeg", "-hide_banner", "-encoders"], capture_output=True, text=True, check=False).stdout
         if "h264_nvenc" in out and _probe_nvenc_usable():
             return ["-c:v", "h264_nvenc", "-preset", "p4", "-cq", "20", "-b:v", "0"]
     except Exception:
@@ -1365,7 +1451,7 @@ def render_from_timeline_spec_url(spec_url: str, output_mp4: str | Path) -> Path
                     "-filter_complex", f"{in_lbls}concat=n={len(dl_parts)}:v=0:a=1[aout]",
                     "-map", "[aout]", "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le", str(base_audio),
                 ])
-                subprocess.run(c_cmd, check=True, timeout=300)
+                _run_tool(c_cmd, check=True, timeout=300)
         elif len(asset_audio_parts) >= 2:
             base_audio = work / "base_audio_merged.wav"
             c_cmd = ["ffmpeg", "-y", "-v", "error"]
@@ -1376,7 +1462,7 @@ def render_from_timeline_spec_url(spec_url: str, output_mp4: str | Path) -> Path
                 "-filter_complex", f"{in_lbls}concat=n={len(asset_audio_parts)}:v=0:a=1[aout]",
                 "-map", "[aout]", "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le", str(base_audio),
             ])
-            subprocess.run(c_cmd, check=True, timeout=300)
+            _run_tool(c_cmd, check=True, timeout=300)
         elif spec.get("audio_url"):
             base_audio = _download_file(spec["audio_url"], work / "base_audio.wav")
         else:
@@ -1450,7 +1536,7 @@ def render_from_timeline_spec_url(spec_url: str, output_mp4: str | Path) -> Path
                     clip_d = base_d + (eff_tr if use_batch_xfade else 0.0)
                     if a.get("role") == "video":
                         trim_mp4 = work / f"scene_vid_{global_shot_idx:03d}.mp4"
-                        subprocess.run(
+                        _run_tool(
                             [
                                 "ffmpeg", "-y", "-v", "error", "-stream_loop", "-1", "-i", str(a["path"]),
                                 "-t", f"{clip_d:.3f}",
@@ -1506,7 +1592,7 @@ def render_from_timeline_spec_url(spec_url: str, output_mp4: str | Path) -> Path
                         "-filter_complex", ";".join(j_filters),
                         "-map", cur_lbl, *enc_join, "-pix_fmt", "yuv420p", str(b_out),
                     ])
-                    subprocess.run(join_cmd, check=True, timeout=900)
+                    _run_tool(join_cmd, check=True, timeout=900)
                     batch_mp4s.append(b_out)
                 else:
                     b_out = work / f"batch_hc_{b_start:03d}.mp4"
@@ -1516,7 +1602,7 @@ def render_from_timeline_spec_url(spec_url: str, output_mp4: str | Path) -> Path
                         for sc in b_clips
                     ]
                     cat_txt.write_text("\n".join(cat_lines) + "\n", encoding="utf-8")
-                    subprocess.run(
+                    _run_tool(
                         [
                             "ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", str(cat_txt),
                             "-c", "copy", str(b_out),
@@ -1536,7 +1622,7 @@ def render_from_timeline_spec_url(spec_url: str, output_mp4: str | Path) -> Path
                 cat_lines = ["ffconcat version 1.0"] + [f"file '{_ffconcat_esc(sc)}'" for sc in batch_mp4s]
                 cat_all.write_text("\n".join(cat_lines) + "\n", encoding="utf-8")
                 base_video = work / "base_video_concat.mp4"
-                subprocess.run(
+                _run_tool(
                     ["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", str(cat_all), "-c", "copy", str(base_video)],
                     check=True,
                     timeout=600,
@@ -1544,7 +1630,7 @@ def render_from_timeline_spec_url(spec_url: str, output_mp4: str | Path) -> Path
 
         if base_audio is None or not base_audio.exists():
             base_audio = work / "silence.mp3"
-            subprocess.run(
+            _run_tool(
                 ["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", f"anullsrc=r=44100:cl=stereo:d={total_dur:.2f}", "-c:a", "libmp3lame", str(base_audio)],
                 check=True,
             )
@@ -1778,7 +1864,7 @@ def render_from_timeline_spec_url(spec_url: str, output_mp4: str | Path) -> Path
             "-t", f"{total_dur:.3f}",
             *enc, "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", str(out),
         ]
-        subprocess.run(full_cmd, check=True, timeout=max(1800, int(total_dur * 4)))
+        _run_tool(full_cmd, check=True, timeout=max(1800, int(total_dur * 4)))
         gdrive_out_url = (
             spec.get("gdrive_output_folder_url")
             or (spec.get("custom") or {}).get("gdrive_output_folder_url")
