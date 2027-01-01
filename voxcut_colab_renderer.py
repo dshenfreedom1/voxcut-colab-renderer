@@ -22,7 +22,7 @@ v2.4.0 Permanent Decoupled Broadcast Compositor ("Deploy Once, Freeze Forever"):
 
 from __future__ import annotations
 
-RENDERER_VERSION = "2.17.7"
+RENDERER_VERSION = "2.17.8"
 
 _KNOWN_SPEC_KEYS = {
     "schema", "version", "width", "height", "fps", "duration_sec", "video_url", "audio_url",
@@ -1089,20 +1089,20 @@ def _render_news_bar_strip(
                     [gx, by0 + int(round(20 * scale)), gx + max(3, int(round(4 * scale))), by1 - int(round(20 * scale))],
                     fill=(234, 179, 8, 255),
                 )
-            left_px_cfg = int(st_d.get("left_margin_px") or 208)
+            left_px_cfg = int(st_d.get("left_margin_px") or 206)
             tx = max(int(round(width * 0.04)), int(round(left_px_cfg * scale)))
-            avail_w = max(240, int(round(width * 0.835)) - tx)
-            sub_fs = max(24, int(round(float(st_d.get("font_size") or 52) * scale)))
+            avail_w = max(240, int(round(width * 0.841)) - tx)
+            sub_fs = max(24, int(round(float(st_d.get("font_size") or 65) * scale)))
             spk_fs = max(16, int(round(sub_fs * (12.0 / 21.0))))
-            sub_bot_pct = float(st_d.get("bottom_margin_pct") if st_d.get("bottom_margin_pct") is not None else 11.7)
+            sub_bot_pct = float(st_d.get("bottom_margin_pct") if st_d.get("bottom_margin_pct") is not None else 11.8)
             sub_bot_y = max(sub_fs + spk_fs + int(round(18 * scale)), int(round(frame_h * (1.0 - sub_bot_pct / 100.0))) - strip_top)
             disp_pri = pri_txt or sec_txt
             if disp_pri and (st_d.get("replace_punct_with_space") or st_d.get("punctuation_to_space")):
                 disp_pri = _apply_punctuation_to_space(disp_pri)
-            sub_top_y = sub_bot_y - sub_fs
+            sub_top_y = sub_bot_y - int(round(sub_fs * 0.88))
             if disp_pri:
                 f_sub = _load_cjk_font(sub_fs, fk)
-                p_txt, fp, ph, p_top = _fit_colab_bar_line(draw, disp_pri, avail_w, sub_fs, max(20, int(round(24 * scale))), 0)
+                p_txt, fp, ph, p_top = _fit_colab_bar_line(draw, disp_pri, avail_w, sub_fs, max(20, int(round(26 * scale))), 0)
                 fp = _load_cjk_font(getattr(fp, "size", sub_fs), fk)
                 sub_top_y = sub_bot_y - ph
                 _draw_colored_line(draw, tx, sub_top_y - p_top, p_txt, fp, (255, 255, 255, 255), stroke_w=0)
@@ -1112,7 +1112,7 @@ def _render_news_bar_strip(
                 sbb = draw.textbbox((0, 0), top_lbl, font=f_spk)
                 spk_h = max(1, sbb[3] - sbb[1])
                 spk_top_y = max(4, sub_top_y - max(8, int(round(14 * scale))) - spk_h)
-                draw.text((tx, spk_top_y - sbb[1]), top_lbl, font=f_spk, fill=(250, 204, 21, 255))
+                draw.text((tx, spk_top_y - sbb[1]), top_lbl, font=f_spk, fill=(254, 221, 97, 255))
         elif theme == "dark_gold":
             bh = int(round(154 * scale))
             y0 = max(6, strip_h - bh - 6)
