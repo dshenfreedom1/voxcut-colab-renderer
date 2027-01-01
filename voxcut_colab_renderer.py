@@ -22,7 +22,7 @@ v2.4.0 Permanent Decoupled Broadcast Compositor ("Deploy Once, Freeze Forever"):
 
 from __future__ import annotations
 
-RENDERER_VERSION = "2.17.6"
+RENDERER_VERSION = "2.17.7"
 
 _KNOWN_SPEC_KEYS = {
     "schema", "version", "width", "height", "fps", "duration_sec", "video_url", "audio_url",
@@ -1006,8 +1006,12 @@ def _render_news_bar_strip(
     strip_h: int,
     work_dir: Path,
     total_dur: float,
+    *,
+    frame_h: int = 1080,
+    style: dict[str, Any] | None = None,
+    has_custom_bar_overlay: bool = False,
 ) -> Path:
-    """Render Template-First TV News Bar ('ntd_classic' or 'dark_gold') with stacked Bilingual ZH+EN safe-box."""
+    """Render Template-First TV News Bar ('ntd_classic', 'dark_gold', or 'read_news_live') with stacked Bilingual ZH+EN safe-box."""
     scale = width / 1920.0 if width >= 1200 else width / 1080.0
     theme = str(nb.get("theme") or "ntd_classic")
     prog = str(nb.get("program_tag") or "NTD NEWS").strip()
@@ -1064,7 +1068,52 @@ def _render_news_bar_strip(
         mx = int(round(width * 0.04))
         bar_w = width - mx * 2
 
-        if theme == "dark_gold":
+        if theme == "read_news_live":
+            st_d = style or {}
+            fk = str(st_d.get("font_key") or "noto_sans_tc_medium")
+            strip_top = max(0, int(frame_h) - int(strip_h))
+            if not has_custom_bar_overlay:
+                bx0 = int(round(width * 0.0718))
+                bx1 = int(round(width * 0.9243))
+                by0 = max(2, int(round(frame_h * 0.7759)) - strip_top)
+                by1 = min(strip_h - 2, int(round(frame_h * 0.9069)) - strip_top)
+                draw.rounded_rectangle(
+                    [bx0, by0, bx1, by1],
+                    radius=max(4, int(round(6 * scale))),
+                    fill=(16, 18, 22, 222),
+                    outline=(255, 255, 255, 58),
+                    width=max(1, int(round(1.5 * scale))),
+                )
+                gx = int(round(width * 0.094))
+                draw.rectangle(
+                    [gx, by0 + int(round(20 * scale)), gx + max(3, int(round(4 * scale))), by1 - int(round(20 * scale))],
+                    fill=(234, 179, 8, 255),
+                )
+            left_px_cfg = int(st_d.get("left_margin_px") or 208)
+            tx = max(int(round(width * 0.04)), int(round(left_px_cfg * scale)))
+            avail_w = max(240, int(round(width * 0.835)) - tx)
+            sub_fs = max(24, int(round(float(st_d.get("font_size") or 52) * scale)))
+            spk_fs = max(16, int(round(sub_fs * (12.0 / 21.0))))
+            sub_bot_pct = float(st_d.get("bottom_margin_pct") if st_d.get("bottom_margin_pct") is not None else 11.7)
+            sub_bot_y = max(sub_fs + spk_fs + int(round(18 * scale)), int(round(frame_h * (1.0 - sub_bot_pct / 100.0))) - strip_top)
+            disp_pri = pri_txt or sec_txt
+            if disp_pri and (st_d.get("replace_punct_with_space") or st_d.get("punctuation_to_space")):
+                disp_pri = _apply_punctuation_to_space(disp_pri)
+            sub_top_y = sub_bot_y - sub_fs
+            if disp_pri:
+                f_sub = _load_cjk_font(sub_fs, fk)
+                p_txt, fp, ph, p_top = _fit_colab_bar_line(draw, disp_pri, avail_w, sub_fs, max(20, int(round(24 * scale))), 0)
+                fp = _load_cjk_font(getattr(fp, "size", sub_fs), fk)
+                sub_top_y = sub_bot_y - ph
+                _draw_colored_line(draw, tx, sub_top_y - p_top, p_txt, fp, (255, 255, 255, 255), stroke_w=0)
+            top_lbl = spk or prog
+            if top_lbl:
+                f_spk = _load_cjk_font(spk_fs, fk)
+                sbb = draw.textbbox((0, 0), top_lbl, font=f_spk)
+                spk_h = max(1, sbb[3] - sbb[1])
+                spk_top_y = max(4, sub_top_y - max(8, int(round(14 * scale))) - spk_h)
+                draw.text((tx, spk_top_y - sbb[1]), top_lbl, font=f_spk, fill=(250, 204, 21, 255))
+        elif theme == "dark_gold":
             bh = int(round(154 * scale))
             y0 = max(6, strip_h - bh - 6)
             draw.rounded_rectangle(
@@ -1829,10 +1878,29 @@ def render_from_timeline_spec_url(spec_url: str, output_mp4: str | Path) -> Path
             nb_binds_subs = nb_enabled and (nb.get("bind_subtitles", True) is not False)
 
             if nb_enabled:
-                nb_h = max(180, int(round(220 * scale)))
-                nb_ff = _render_news_bar_strip(nb, cues, width, nb_h, work, total_dur)
+                is_rn = str(nb.get("theme") or "") == "read_news_live"
+                nb_h = max(260, int(round(360 * scale))) if is_rn else max(180, int(round(220 * scale)))
+                has_bar_ov = any(
+                    isinstance(bo, dict) and bo.get("enabled", True) and (
+                        float(bo.get("width_pct") or 0) >= 65.0
+                        or float(bo.get("y_pct") or 0) >= 60.0
+                        or any(k in str(bo.get("name") or "").lower() for k in ("bar", "字幕", "read"))
+                    )
+                    for bo in (spec.get("brand_overlays") or [])
+                )
+                nb_ff = _render_news_bar_strip(
+                    nb,
+                    cues,
+                    width,
+                    nb_h,
+                    work,
+                    total_dur,
+                    frame_h=height,
+                    style=style,
+                    has_custom_bar_overlay=has_bar_ov,
+                )
                 cmd.extend(["-f", "concat", "-safe", "0", "-i", str(nb_ff)])
-                nb_y = max(0, height - nb_h - int(round(height * float(nb.get("bottom_pct", 3.0)) / 100.0)))
+                nb_y = max(0, height - nb_h) if is_rn else max(0, height - nb_h - int(round(height * float(nb.get("bottom_pct", 3.0)) / 100.0)))
                 filters.append(f"{v_cur}[{next_idx}:v]overlay=0:{nb_y}:eof_action=pass:shortest=0,format=yuv420p[vnb]")
                 v_cur = "[vnb]"
                 next_idx += 1
